@@ -338,7 +338,7 @@ func (s *Store[E]) set(obj E) (E, error) {
 	}
 
 	if err := os.WriteFile(filepath.Join(s.dir, obj.GetID()), data, 0666); err != nil {
-		return utils.Zero[E](), nil
+		return utils.Zero[E](), fmt.Errorf("failed to write object to store: %w", err)
 	}
 
 	return obj, nil
