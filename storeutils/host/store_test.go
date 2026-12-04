@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 
 	"github.com/ironcore-dev/provider-utils/apiutils/api"
+	"github.com/ironcore-dev/provider-utils/storeutils/host"
 	"github.com/ironcore-dev/provider-utils/storeutils/store"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -299,6 +300,139 @@ var _ = Describe("Store", func() {
 
 			Eventually(watch.Events()).Should(Receive(HaveField("Type", store.WatchEventTypeDeleted)))
 			Consistently(watch.Events()).ShouldNot(Receive())
+		})
+	})
+
+	Describe("Write failure handling", func() {
+		It("should return an error instead of panicking when Create cannot write the object", func(ctx SpecContext) {
+			if os.Geteuid() == 0 {
+				Skip("permission-based poisoning does not affect root")
+			}
+
+			watch, err := dummyStore.Watch(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(watch.Stop)
+
+			By("making the store directory read-only, so WriteFile fails while the not-exists check still works")
+			Expect(os.Chmod(tmpDir, 0o555)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(os.Chmod(tmpDir, 0o755)).To(Succeed())
+			})
+
+			By("creating the object")
+			obj, err := dummyStore.Create(ctx, &Dummy{
+				Metadata: api.Metadata{ID: "create-write-fail"},
+			})
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("failed to write object to store"))
+			Expect(obj).To(BeNil())
+
+			By("not emitting a watch event")
+			Consistently(watch.Events()).ShouldNot(Receive())
+
+			By("not persisting anything")
+			_, err = dummyStore.Get(ctx, "create-write-fail")
+			Expect(err).To(MatchError(store.ErrNotFound))
+		})
+
+		It("should return an error instead of panicking when Update cannot write the object", func(ctx SpecContext) {
+			if os.Geteuid() == 0 {
+				Skip("permission-based poisoning does not affect root")
+			}
+
+			obj := createDummy(ctx, dummyStore, "update-write-fail", nil, "original")
+
+			By("making the stored file and store directory read-only, so WriteFile fails while reads still succeed")
+			file := filepath.Join(tmpDir, obj.GetID())
+			Expect(os.Chmod(file, 0o444)).To(Succeed())
+			Expect(os.Chmod(tmpDir, 0o555)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(os.Chmod(tmpDir, 0o755)).To(Succeed())
+				Expect(os.Chmod(file, 0o644)).To(Succeed())
+			})
+
+			obj.Spec = "changed"
+			updated, err := dummyStore.Update(ctx, obj)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("failed to write object to store"))
+			Expect(updated).To(BeNil())
+
+			By("leaving the persisted object unchanged")
+			stored, err := dummyStore.Get(ctx, "update-write-fail")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(stored.Spec).To(Equal("original"))
+		})
+
+		It("should surface an error when Delete cannot persist the deletion timestamp", func(ctx SpecContext) {
+			if os.Geteuid() == 0 {
+				Skip("permission-based poisoning does not affect root")
+			}
+
+			obj, err := dummyStore.Create(ctx, &Dummy{
+				Metadata: api.Metadata{ID: "delete-write-fail", Finalizers: []string{"test-finalizer"}},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(dummyStore.Delete, ctx, obj.GetID())
+
+			By("making the stored file and store directory read-only")
+			file := filepath.Join(tmpDir, obj.GetID())
+			Expect(os.Chmod(file, 0o444)).To(Succeed())
+			Expect(os.Chmod(tmpDir, 0o555)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(os.Chmod(tmpDir, 0o755)).To(Succeed())
+				Expect(os.Chmod(file, 0o644)).To(Succeed())
+			})
+
+			By("deleting the object with finalizers, which must persist the deletion timestamp")
+			err = dummyStore.Delete(ctx, obj.GetID())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("failed to set object metadata"))
+
+			By("not dropping the deletion metadata silently")
+			stored, err := dummyStore.Get(ctx, obj.GetID())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(stored.GetDeletedAt()).To(BeNil())
+		})
+
+		It("should recover without restart once the write failure is resolved", func(ctx SpecContext) {
+			if os.Geteuid() == 0 {
+				Skip("permission-based poisoning does not affect root")
+			}
+
+			By("making the store directory read-only")
+			Expect(os.Chmod(tmpDir, 0o555)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(os.Chmod(tmpDir, 0o755)).To(Succeed())
+			})
+
+			_, err := dummyStore.Create(ctx, &Dummy{
+				Metadata: api.Metadata{ID: "recover-write-fail"},
+			})
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("failed to write object to store"))
+
+			By("resolving the failure")
+			Expect(os.Chmod(tmpDir, 0o755)).To(Succeed())
+
+			By("creating the object again")
+			obj, err := dummyStore.Create(ctx, &Dummy{
+				Metadata: api.Metadata{ID: "recover-write-fail"},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(obj).NotTo(BeNil())
+			DeferCleanup(dummyStore.Delete, ctx, "recover-write-fail")
+		})
+
+		It("should fail NewStore when the store directory cannot be created", func() {
+			file := filepath.Join(GinkgoT().TempDir(), "regular-file")
+			Expect(os.WriteFile(file, []byte("x"), 0o600)).To(Succeed())
+
+			_, err := host.NewStore[*Dummy](host.Options[*Dummy]{
+				Dir:     filepath.Join(file, "sub"),
+				NewFunc: func() *Dummy { return &Dummy{} },
+			})
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("error creating store directory"))
 		})
 	})
 })
