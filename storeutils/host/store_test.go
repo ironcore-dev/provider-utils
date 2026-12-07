@@ -372,7 +372,6 @@ var _ = Describe("Store", func() {
 				Metadata: api.Metadata{ID: "delete-write-fail", Finalizers: []string{"test-finalizer"}},
 			})
 			Expect(err).NotTo(HaveOccurred())
-			DeferCleanup(dummyStore.Delete, ctx, obj.GetID())
 
 			By("making the stored file and store directory read-only")
 			file := filepath.Join(tmpDir, obj.GetID())
@@ -381,6 +380,7 @@ var _ = Describe("Store", func() {
 			DeferCleanup(func() {
 				Expect(os.Chmod(tmpDir, 0o755)).To(Succeed())
 				Expect(os.Chmod(file, 0o644)).To(Succeed())
+				Expect(os.Remove(file)).To(Succeed())
 			})
 
 			By("deleting the object with finalizers, which must persist the deletion timestamp")
